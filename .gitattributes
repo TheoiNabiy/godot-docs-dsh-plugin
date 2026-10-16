@@ -1,0 +1,10 @@
+# Keep every text file LF in the repository and in checkouts, so a Windows
+# checkout does not rewrite all line endings on the next commit.
+* text=auto eol=lf
+
+# Binary assets, if any are ever added
+*.png binary
+*.jpg binary
+*.webp binary
+*.ogg binary
+*.wav binary

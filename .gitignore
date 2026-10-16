@@ -1,0 +1,20 @@
+# Dependencies (the harness stubs in test/node_modules are installed, not vendored)
+node_modules/
+package-lock.json
+
+# Legacy DSH settings scope
+.settings/
+
+# OS / editor / tooling noise
+.DS_Store
+Thumbs.db
+desktop.ini
+*.swp
+.idea/
+.vscode/
+*.log
+
+# Local scratch: probes, fixtures and index caches never belong in the repo
+.tmp-*/
+*.tmp
+.gh-token.tmp

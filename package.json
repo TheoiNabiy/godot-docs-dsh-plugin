@@ -1,0 +1,59 @@
+{
+  "name": "godot-docs",
+  "version": "0.3.1",
+  "description": "DSH (DeepSeek Harness) plugin: turns a local checkout of the official Godot documentation into agent tools — offline ranked search, class reference and member lookup, code samples, and API checks — so Godot code is written against the real engine version instead of model memory.",
+  "type": "module",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheoiNabiy/godot-docs-dsh-plugin.git"
+  },
+  "homepage": "https://github.com/TheoiNabiy/godot-docs-dsh-plugin#readme",
+  "bugs": {
+    "url": "https://github.com/TheoiNabiy/godot-docs-dsh-plugin/issues"
+  },
+  "main": "plugin/godot-docs.mjs",
+  "exports": {
+    ".": "./plugin/godot-docs.mjs"
+  },
+  "files": [
+    "plugin/",
+    "cordis.patch.yml",
+    "README.md",
+    "README.zh-CN.md",
+    "CHANGELOG.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "godot",
+    "godot-engine",
+    "godot-4",
+    "documentation",
+    "offline-docs",
+    "game-development",
+    "ai-agent"
+  ],
+  "scripts": {
+    "test": "node test/run.mjs",
+    "bench": "node test/bench.mjs"
+  },
+  "peerDependencies": {
+    "@deepseek-ai/dsh-tools": ">=0.1.6-0",
+    "@deepseek-ai/schemastery": "^3.18.0"
+  },
+  "peerDependenciesMeta": {
+    "@deepseek-ai/dsh-tools": {
+      "optional": true
+    },
+    "@deepseek-ai/schemastery": {
+      "optional": true
+    }
+  },
+  "license": "MIT",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    }
+  }
+}

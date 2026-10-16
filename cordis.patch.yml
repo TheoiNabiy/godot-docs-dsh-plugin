@@ -1,0 +1,5 @@
+# godot-docs bundle layer: register the tool plugin row.
+# Install with: dsh plugin --profile <profile> add <path-or-git-url-of-this-package>
+- insert:
+    - id: tool-godot-docs
+      name: godot-docs
