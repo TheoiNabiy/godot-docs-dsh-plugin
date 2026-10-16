@@ -17,4 +17,5 @@ desktop.ini
 # Local scratch: probes, fixtures and index caches never belong in the repo
 .tmp-*/
 *.tmp
-.gh-token.tmp
+# transient local scratch (removed after use; listed so an accidental leftover is never committed)
+*.tmp.cmd
