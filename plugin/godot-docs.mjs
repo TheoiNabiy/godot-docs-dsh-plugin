@@ -29,6 +29,11 @@
  *
  * Degradation: a missing docs tree never throws from `apply`; tools return
  * guidance instead, and the pure-file tools keep working if any root resolves.
+ *
+ * Host services: only the services named in `inject` (plus ones wired through
+ * `ctx.inject`) are readable as `ctx.<name>`. Services this plugin treats as
+ * OPTIONAL — `sandboxPolicy`, `timer` — are read through `ctx.get(name)`; DSH
+ * >= 0.2.1 makes a plain property read of an undeclared service throw.
  */
 
 import { defineTool as defineToolOfficial } from '@deepseek-ai/dsh-tools'
@@ -129,6 +134,25 @@ export function apply(ctx, config) {
     try {
       if (ctx.logger && typeof ctx.logger[level] === 'function') ctx.logger[level]('[godot-docs] ' + message)
     } catch (e) {}
+  }
+
+  /**
+   * Read an optional Host service without declaring a hard dependency.
+   *
+   * Cordis only exposes a service on `ctx` for plugins that declared it in
+   * `inject` (or `ctx.inject`); reading an undeclared one now throws
+   * `cannot get property "<name>" without inject`. `ctx.get(name)` is the
+   * documented optional-access form and yields `undefined` when the composition
+   * does not provide the service, which is what the defensive callers here want
+   * (the plugin also runs on older DSH builds that have neither service).
+   */
+  function optionalService(key) {
+    try {
+      if (typeof ctx.get === 'function') return ctx.get(key)
+      return ctx[key]
+    } catch (e) {
+      return undefined
+    }
   }
 
   // ── configuration plumbing (mirrors godot-bridge's engine-path handling) ──
@@ -451,13 +475,14 @@ export function apply(ctx, config) {
 
   /**
    * The `workspace-write` boundary DSH itself computes for this call
-   * (`ctx.sandboxPolicy`), so the plugin agrees with the sandbox and the system
-   * prompt instead of guessing from the process cwd. Read defensively: the
-   * service is absent in some compositions, `resolve` is session-optional, and
-   * its fallback root may itself be the profile directory — which is filtered.
+   * (`sandboxPolicy`, an optional service — see optionalService), so the plugin
+   * agrees with the sandbox and the system prompt instead of guessing from the
+   * process cwd. Read defensively: the service is absent in some compositions,
+   * `resolve` is session-optional, and its fallback root may itself be the
+   * profile directory — which is filtered.
    */
   function policyWorkspaceRoot(exec) {
-    const policy = ctx.sandboxPolicy
+    const policy = optionalService('sandboxPolicy')
     if (!policy) return ''
     let direct
     try { direct = policy.workspaceRoot } catch (e) { direct = undefined }
@@ -2097,10 +2122,13 @@ const DOCS_PATH_PARAM = {
   }
 
   // Warm the index in the background so the first tool call is not the one
-  // paying for the scan. Failures are reported through godot_docs_status.
+  // paying for the scan. `timer` is optional and only reachable through
+  // `ctx.get` (see optionalService); its helper is `timeout(callback, delay)`.
+  // Failures are reported through godot_docs_status.
   try {
-    if (typeof ctx.timer !== 'undefined' && ctx.timer && typeof ctx.timer.setTimeout === 'function') {
-      ctx.timer.setTimeout(() => {
+    const timer = optionalService('timer')
+    if (timer && typeof timer.timeout === 'function') {
+      timer.timeout(() => {
         try { ensureRoots(undefined) } catch (e) {}
       }, 1500)
     }

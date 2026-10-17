@@ -1,5 +1,30 @@
 # Changelog
 
+## 0.3.2
+
+Compatibility fix for DSH 0.2.1 (`0.2.1-rc.2`), which made Cordis enforce
+`inject` on service access: reading an undeclared service now throws
+`cannot get property "<name>" without inject`.
+
+- **Every tool call failed with `cannot get property "sandboxPolicy" without
+  inject`.** `policyWorkspaceRoot` read `ctx.sandboxPolicy` directly, but the
+  plugin never declared that service (its `inject` is `['tools',
+  'systemPrompt']`). It now reads the service through `ctx.get('sandboxPolicy')`,
+  the documented *optional* access form, which also keeps working on
+  compositions and older builds that do not provide the service at all.
+- **The background index warm-up was dead code.** The same strictness turned
+  `typeof ctx.timer` into a thrown error (silently swallowed), and the guard
+  looked for `timer.setTimeout`, which the timer service never had. It now uses
+  `ctx.get('timer')` and the documented `timer.timeout(callback, delay)` helper,
+  so the first tool call no longer pays for the scan.
+- Single optional-service reader (`optionalService`) documents why neither
+  service can be accessed as a plain `ctx.<name>` property.
+- Regression coverage: the test fixture's `ctx` is now a proxy that throws the
+  same `cannot get property "<name>" without inject` error for a direct service
+  read, so this class of breakage fails `npm test` instead of shipping.
+- No behavioural change to the tool schemas or the docs index; the index cache
+  is rebuilt once because the cache fingerprint includes the plugin version.
+
 ## 0.3.1
 
 Workspace-root fixes (reported from a real session: `godot_docs_project_search`

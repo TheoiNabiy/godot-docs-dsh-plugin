@@ -1,6 +1,6 @@
 {
   "name": "godot-docs",
-  "version": "0.3.1",
+  "version": "0.3.2",
   "description": "DSH (DeepSeek Harness) plugin: turns a local checkout of the official Godot documentation into agent tools — offline ranked search, class reference and member lookup, code samples, and API checks — so Godot code is written against the real engine version instead of model memory.",
   "type": "module",
   "repository": {

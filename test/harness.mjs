@@ -198,14 +198,20 @@ function buildFixture() {
 function makeContext(workspaceRoot) {
   const registered = new Map()
   const sections = []
-  const ctx = {
+  // Host services are only reachable through `ctx.get(name)` / `ctx.inject`:
+  // DSH >= 0.2.1 rejects a plain `ctx.<name>` read of an undeclared service
+  // with `cannot get property "<name>" without inject`. This fixture mirrors
+  // that rule so a direct read in the plugin fails the test suite.
+  const services = {
+    sandboxPolicy: { resolve: () => ({ workspaceRoot: workspaceRoot || docsRoot }) },
+    timer: { setTimeout: (fn, ms) => setTimeout(fn, ms) },
+  }
+  const base = {
     logger: {
       info: (m) => { if (!quiet) console.log('  [info] ' + m) },
       warn: (m) => console.log('  [warn] ' + m),
       error: (m) => console.log('  [error] ' + m),
     },
-    timer: { setTimeout: (fn, ms) => setTimeout(fn, ms) },
-    sandboxPolicy: { resolve: () => ({ workspaceRoot: workspaceRoot || docsRoot }) },
     systemPrompt: { section: (s) => { sections.push(s); return () => {} } },
     tools: {
       register: (def) => {
@@ -217,7 +223,18 @@ function makeContext(workspaceRoot) {
     effect: (fn) => fn(),
     inject: () => {},
     fiber: { entry: null },
+    get: (name) => services[name],
   }
+  const ctx = new Proxy(base, {
+    get(target, prop, receiver) {
+      if (Reflect.has(target, prop)) return Reflect.get(target, prop, receiver)
+      if (Reflect.has(services, prop)) {
+        throw new Error(`cannot get property "${String(prop)}" without inject`)
+      }
+      return undefined
+    },
+    has: (target, prop) => Reflect.has(target, prop) || Reflect.has(services, prop),
+  })
   return { ctx, registered, sections }
 }
 
