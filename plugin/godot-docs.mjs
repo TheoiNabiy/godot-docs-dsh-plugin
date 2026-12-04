@@ -291,6 +291,10 @@ export function apply(ctx) {
 
     const bundled = loadBundledIndex()
     if (indexMatchesTree(bundled, manifest)) {
+      // The shipped artifact is the normal path, so a cold scan (the only other
+      // place that prunes) may never happen. Drop caches left by older plugin
+      // versions here, otherwise every upgrade keeps a 30 MiB orphan on disk.
+      pruneStaleCaches()
       return Object.assign({}, bundled, {
         key: BUNDLED_INDEX_KEY, root, source, cached: true, origin: 'bundled-index',
       })
