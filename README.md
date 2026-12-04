@@ -1,5 +1,7 @@
 # godot-docs
 
+**English** · [简体中文](README.zh-CN.md)
+
 Offline Godot documentation for [DSH](https://github.com/deepseek-ai), exposed as eleven agent
 tools. The docs ship inside the package — the Godot 4.7 sources, 1 597 pages — so the agent
 quotes real pages instead of reciting from memory.

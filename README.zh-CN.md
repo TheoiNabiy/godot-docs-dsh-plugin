@@ -1,5 +1,7 @@
 # godot-docs
 
+[English](README.md) · **简体中文**
+
 面向 [DSH](https://github.com/deepseek-ai)（DeepSeek Harness）的离线 Godot 文档插件，提供
 11 个 Agent 工具。文档随包分发——官方 Godot 4.7 文档源码，1597 页——因此 Agent 引用的是
 真实页面，而不是凭记忆作答。
