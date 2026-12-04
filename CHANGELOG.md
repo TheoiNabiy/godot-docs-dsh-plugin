@@ -1,5 +1,48 @@
 # Changelog
 
+## 0.4.0
+
+**The documentation is now part of the artifact.** This release removes every path
+by which the plugin used to find documentation on the user's disk.
+
+- **The docs ship with the plugin.** `docs/` (the official Godot 4.7 documentation
+  sources: 1 597 pages / 32 MiB) is now part of the package and of its `files`, so
+  installing the bundle is the whole setup — there is no `godot-docs` checkout to
+  clone and no local directory to keep in sync.
+- **The index ships too.** `data/docs-index.json.gz` (3.5 MiB gzipped, 30 MiB of
+  JSON) makes the first call after an install instant instead of an 18-second scan,
+  and removes any dependency on a writable cache directory. The artifact is
+  validated against the pages on disk (page count + total bytes) and degrades to a
+  rebuild when stale; `npm run build:index` regenerates it, and `npm test` fails
+  when it is out of date.
+- **`docsPath` and the whole `Config` are gone.** The plugin exports no `Config`
+  now. A stale `config: { docsPath: ... }` in a profile patch is ignored instead of
+  honoured, so an upgrade neither breaks the plugin nor silently starts reading a
+  local path again.
+- **`godot_set_docs_path` is gone.** There is nothing left to set.
+- **Every docs-root probe is gone.** Explicit `docs_path` arguments, `docsPath`,
+  session-workspace probing, parent-directory walks and the list of conventional
+  install locations no longer exist: `resolveRoots()` returns the package's own
+  `docs/` or an integrity error. No docs tool accepts a `docs_path` parameter.
+- **`godot_docs_status`** now reports `docs_source: "bundled"`,
+  `bundled_docs_root`, `configured_docs_path: null` and an `index_source` of
+  `bundled-index` / `disk-cache` / `fresh-scan`.
+- **The index cache** is keyed by plugin version rather than install path, so
+  several installations share one cache, and caches from older versions are pruned
+  (previously every upgrade orphaned a 30 MiB file).
+- **System prompt:** the "how to wire up the docs path" section is removed, and the
+  authority section now says the documentation is built in.
+- **Project tools are unchanged.** `godot_docs_project_search`,
+  `godot_docs_api_check(paths)` and `godot_docs_project_settings(path)` still
+  resolve *project* directories from the session workspace — that is project
+  source, not documentation.
+- **Tests** (41 checks) assert the new contract: no `Config` export, no `docs_path`
+  parameter on any tool, a leftover `docsPath` config is inert, the bundled tree is
+  complete, and the shipped index matches `docs/`.
+- **Breaking** for anyone who used the plugin to document a different docs tree
+  (e.g. a pre-release engine): that is the intended trade-off, because the
+  documentation now always matches the plugin version exactly.
+
 ## 0.3.2
 
 Compatibility fix for DSH 0.2.1 (`0.2.1-rc.2`), which made Cordis enforce

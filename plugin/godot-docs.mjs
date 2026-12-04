@@ -1,34 +1,33 @@
 /**
  * godot-docs — offline Godot 4.x documentation for DSH
  * ===================================================
- * Standard DSH plugin shape: named `name` / `inject` / `Config` / `apply`
- * exports, tools built with the official `@deepseek-ai/dsh-tools` `defineTool`
- * and registered through `ctx.tools.register`.
+ * Standard DSH plugin shape: named `name` / `inject` / `apply` exports, tools
+ * built with the official `@deepseek-ai/dsh-tools` `defineTool` and registered
+ * through `ctx.tools.register`. There is deliberately NO `Config`: this plugin
+ * has nothing to configure.
  *
  * What it does
  * ------------
- * Turns a local checkout of the official Godot documentation sources
- * (`godot-docs`, i.e. a directory containing `classes/class_*.rst.txt`) into
- * agent tools: ranked search, class reference lookup, exact member lookup,
- * code-example extraction, and whole-page/section reading. It also installs a
- * system-prompt section that tells the agent to answer Godot API questions
- * from these tools rather than from memory, because the docs in the tree are
- * the authoritative version for THIS project's engine build.
+ * SHIPS the official Godot documentation sources inside the package (the
+ * `docs/` folder next to `plugin/`, i.e. `classes/class_*.rst.txt` plus the
+ * tutorials) and turns them into agent tools: ranked search, class reference
+ * lookup, exact member lookup, code-example extraction, and whole-page/section
+ * reading. It also installs a system-prompt section that tells the agent to
+ * answer Godot API questions from these tools rather than from memory.
+ *
+ * The documentation is part of the artifact, not of the machine: the plugin
+ * NEVER reads a docs directory from the user's filesystem, never probes the
+ * workspace, and has no docsPath setting. Installing the bundle is the whole
+ * setup, and two machines with the same plugin version answer from byte-for-byte
+ * identical documentation.
  *
  * Composition row (this bundle's cordis.patch.yml):
  *   - id: tool-godot-docs
  *     name: godot-docs
  *
- * Configuration (official cordis Config, user-owned):
- *   docsPath - path to the Godot documentation source tree. OPTIONAL: when
- *   unset, the plugin probes the session workspace, its parents and a few
- *   conventional locations, and picks the first directory that looks like a
- *   Godot docs checkout. `godot_set_docs_path` persists the value through the
- *   profile configuration service (DSH >= 0.2) or the legacy settings scope
- *   (DSH 0.1.x) exactly like godot-bridge does for the engine path.
- *
- * Degradation: a missing docs tree never throws from `apply`; tools return
- * guidance instead, and the pure-file tools keep working if any root resolves.
+ * Degradation: a missing/incomplete `docs/` folder never throws from `apply`;
+ * every docs tool returns the same explicit built-in-integrity error and the
+ * pure-file tools (project search / scene validation) keep working.
  *
  * Host services: only the services named in `inject` (plus ones wired through
  * `ctx.inject`) are readable as `ctx.<name>`. Services this plugin treats as
@@ -37,17 +36,16 @@
  */
 
 import { defineTool as defineToolOfficial } from '@deepseek-ai/dsh-tools'
-import Schema from '@deepseek-ai/schemastery'
-import { existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { dirname, join, resolve as resolvePath } from 'node:path'
 import { fileURLToPath } from 'node:url'
+import { gunzipSync } from 'node:zlib'
 
 import {
   INDEX_VERSION,
   buildRootIndex,
   cleanLines,
-  detectDocsVersion,
   extractCodeBlocks,
   findAncestors,
   findHeading,
@@ -83,50 +81,49 @@ const PKG_VERSION = (() => {
  */
 const CACHE_FINGERPRINT = `${INDEX_VERSION}+${PKG_VERSION}`
 
-// `docsPath` is a VOLATILE field on DSH >= 0.2 (the settings form edits it in
-// place, so the resolved value is a frozen `{ get() }` reference). Older
-// schemastery builds without `.volatile()` keep a plain field.
-const docsPathField = Schema.string().default('')
-export const Config = Schema.object({
-  docsPath: typeof docsPathField.volatile === 'function' ? docsPathField.volatile() : docsPathField,
-})
+/**
+ * The documentation tree that SHIPS WITH THIS PACKAGE: `docs/` next to
+ * `plugin/`. It is resolved from this module's own URL, so it is correct however
+ * the package was installed (npm registry, git URL, a linked checkout) and can
+ * never point at a user directory.
+ */
+const BUNDLED_DOCS_ROOT = (() => {
+  try {
+    return fileURLToPath(new URL('../docs', import.meta.url))
+  } catch (e) {
+    return join(dirname(fileURLToPath(import.meta.url)), '..', 'docs')
+  }
+})()
 
-/** Conventional locations probed when no docs path is configured. */
-const CONVENTIONAL_ROOTS = [
-  join(homedir(), 'godot-docs'),
-  join(homedir(), 'Documents', 'godot-docs'),
-  'C:/godot/godot-docs',
-  '/usr/local/share/godot-docs',
-  '/opt/godot-docs',
-]
+/**
+ * The prebuilt index that ships next to the docs (`npm run build:index`). It is
+ * a pure optimisation: when absent or stale the pages are scanned instead.
+ */
+const BUNDLED_INDEX_FILE = (() => {
+  try {
+    return fileURLToPath(new URL('../data/docs-index.json.gz', import.meta.url))
+  } catch (e) {
+    return join(dirname(fileURLToPath(import.meta.url)), '..', 'data', 'docs-index.json.gz')
+  }
+})()
+
+/**
+ * Cache key for the built-in tree. It deliberately does NOT depend on the
+ * install path: one package version ships byte-identical docs, so every
+ * installation on this machine can share a single index cache instead of
+ * re-scanning 32 MiB of RST per install.
+ */
+const BUNDLED_INDEX_KEY = rootKey('godot-docs-bundled@' + PKG_VERSION)
 
 const MAX_RESULTS = 12
 const DEFAULT_EXCERPT_CHARS = 1200
 
 /**
- * Split a configured docsPath value into one or more directory paths. Several
- * trees may be listed (e.g. a docs checkout plus a local API dump), separated
- * by `;`, `,`, newlines, or Windows/POSIX path-list separators.
+ * DSH calls `apply(ctx, config)`. This plugin declares no `Config`, so any
+ * config left in a profile patch (`config: { docsPath: ... }` from <= 0.3.x) is
+ * ignored on purpose: the documentation is shipped, not configured.
  */
-function parsePathList(value) {
-  if (value === undefined || value === null) return []
-  if (Array.isArray(value)) {
-    const out = []
-    for (const item of value) for (const p of parsePathList(item)) out.push(p)
-    return out
-  }
-  const raw = typeof value === 'string' ? value : (typeof value.get === 'function' ? value.get() : '')
-  if (typeof raw !== 'string') return []
-  const parts = raw.split(/[\n;]+|,(?=\s*[A-Za-z]:[\\/]|\/)/)
-  const out = []
-  for (let part of parts) {
-    part = part.trim().replace(/^["']|["']$/g, '').trim()
-    if (part.length > 0) out.push(part)
-  }
-  return out
-}
-
-export function apply(ctx, config) {
+export function apply(ctx) {
   const tools = ctx.tools
   if (tools === undefined) return
 
@@ -155,70 +152,11 @@ export function apply(ctx, config) {
     }
   }
 
-  // ── configuration plumbing (mirrors godot-bridge's engine-path handling) ──
-  function readField(value) {
-    return value && typeof value.get === 'function' ? value.get() : value
-  }
-  let docsWriter = null // DSH >= 0.2: configEditor.edit -> profile patch
-  let docsScope = null  // DSH 0.1.x: settings scope
-  /** The `docs_path` value of the call currently being served (see configuredPaths). */
-  let explicitPaths = ''
-  function configuredPaths() {
-    const source = docsWriter ? config : (docsScope ? safeScopeGet() : config)
-    const raw = source ? readField(source.docsPath) : ''
-    // The live `config` also carries whatever the caller passed as `docs_path`,
-    // because some tool layers merge the call arguments into the plugin config.
-    // Split the two apart so each root is labelled (and prioritised) by where
-    // it actually came from.
-    const all = parsePathList(raw)
-    const explicit = new Set(parsePathList(explicitPaths))
-    return all.filter((p) => !explicit.has(p))
-  }
-  function safeScopeGet() {
-    try { return docsScope.get() } catch (e) { return config }
-  }
-  ctx.inject(['configEditor'], function (cctx) {
-    try {
-      const editor = cctx.configEditor
-      if (!editor || typeof editor.edit !== 'function') return
-      docsWriter = async function (p) {
-        const own = ctx.fiber && ctx.fiber.entry ? ctx.fiber.entry : null
-        const rows = typeof editor.entries === 'function' ? editor.entries() : []
-        const entry = rows.find((row) => row === own)
-          || rows.find((row) => row && row.options && row.options.name === 'godot-docs')
-        if (!entry) {
-          throw new Error('cannot locate this plugin\'s configuration entry (a home patch or command-line overlay may own it); set `docsPath` by hand in the `tool-godot-docs` row config of the profile\'s cordis.patch.yml instead')
-        }
-        await editor.edit(entry, (previous) => Object.assign({}, previous, { docsPath: p }))
-      }
-    } catch (e) {
-      log('warn', 'configEditor wiring skipped: ' + String((e && e.message) || e))
-    }
-  })
-  ctx.inject(['settings'], function (sctx) {
-    try {
-      const settings = sctx.settings
-      if (!settings || typeof settings.register !== 'function') return
-      docsScope = settings.register(name, Config, {
-        base: config,
-        validate: (value) => {
-          const first = parsePathList(value ? readField(value.docsPath) : '')[0]
-          if (first && !existsSync(first)) {
-            throw new Error('godot-docs: docsPath points to a nonexistent path: "' + first + '"')
-          }
-        },
-      })
-    } catch (e) {
-      log('warn', 'legacy settings registration skipped: ' + String((e && e.message) || e))
-    }
-  })
-
   // ── index management ─────────────────────────────────────────────────────
   // roots: [{ key, root, index, error, source }]
   let roots = []
-  let rootsSignature = ''
-  /** True when the last resolution was an explicit docs_path that held no docs. */
-  let explicitFailure = false
+  /** Why the bundled tree could not be served (surfaced by godot_docs_status). */
+  let rootsDiagnosis = null
   // The index cache is a pure optimisation: the host process may be confined
   // and unable to write any of these (the file sandbox blocks writes outside
   // the session workspace), in which case the in-memory index is rebuilt per
@@ -231,7 +169,6 @@ export function apply(ctx, config) {
     const tmp = (process.env.DSH_CACHE_DIR || process.env.TEMP || process.env.TMP || '').trim()
     if (tmp.length > 0) cacheCandidates.push(join(tmp, 'godot-docs-cache'))
   } catch (e) {}
-  const cacheDir = cacheCandidates[0]
   let cacheDirResolved = null
 
   function ensureCacheDir() {
@@ -252,18 +189,79 @@ export function apply(ctx, config) {
     return dir ? join(dir, 'index-' + key + '.json') : ''
   }
 
-  function loadCachedIndex(root) {
-    const key = rootKey(root)
-    const file = cacheFileFor(key)
+  function loadCachedIndex() {
+    const file = cacheFileFor(BUNDLED_INDEX_KEY)
     if (!file || !existsSync(file)) return null
     try {
       const parsed = JSON.parse(readFileSync(file, 'utf8'))
       if (!parsed || parsed.version !== INDEX_VERSION) return null
       if (parsed.fingerprint !== CACHE_FINGERPRINT) return null
+      if (!parsed.docs || typeof parsed.docs !== 'object') return null
       return parsed
     } catch (e) {
       return null
     }
+  }
+
+  /**
+   * The index that ships in `data/docs-index.json.gz`, generated from `docs/` by
+   * `npm run build:index`. Loading it is what makes the first tool call after an
+   * install instant instead of an 18-second scan, and it needs no writable cache
+   * directory at all.
+   */
+  function loadBundledIndex() {
+    if (!existsSync(BUNDLED_INDEX_FILE)) return null
+    try {
+      const parsed = JSON.parse(gunzipSync(readFileSync(BUNDLED_INDEX_FILE)).toString('utf8'))
+      if (!parsed || parsed.version !== INDEX_VERSION) return null
+      if (parsed.fingerprint !== CACHE_FINGERPRINT) return null
+      if (!parsed.docs || typeof parsed.docs !== 'object') return null
+      return parsed
+    } catch (e) {
+      log('warn', 'the bundled docs index is unreadable and will be rebuilt: ' + String((e && e.message) || e))
+      return null
+    }
+  }
+
+  /**
+   * Cheap identity of the docs tree on disk: page count plus total bytes. It
+   * costs one stat per page (~1600) and is what lets a prebuilt index be trusted
+   * without re-reading 32 MiB of RST: if the shipped pages and the index
+   * disagree, the index is stale and the tree is scanned instead.
+   */
+  function docsManifest(root) {
+    try {
+      const pages = listPages(root)
+      let totalBytes = 0
+      for (const page of pages) totalBytes += page.size
+      return { pageCount: pages.length, totalBytes }
+    } catch (e) {
+      return null
+    }
+  }
+
+  function indexMatchesTree(index, manifest) {
+    if (!index || !manifest) return false
+    return index.pageCount === manifest.pageCount && index.totalBytes === manifest.totalBytes
+  }
+
+  /**
+   * Drop index files written by an older plugin version. The key includes the
+   * plugin version, so an upgrade would otherwise leave a 30 MiB orphan behind
+   * on every release. Only files matching this plugin's own `index-*.json`
+   * pattern in its own cache directory are touched.
+   */
+  function pruneStaleCaches() {
+    const dir = ensureCacheDir()
+    if (!dir) return
+    try {
+      for (const info of readdirSync(dir, { withFileTypes: true })) {
+        if (!info.isFile()) continue
+        if (!/^index-[0-9a-f]+\.json$/.test(info.name)) continue
+        if (info.name === 'index-' + BUNDLED_INDEX_KEY + '.json') continue
+        try { unlinkSync(join(dir, info.name)) } catch (e) {}
+      }
+    } catch (e) {}
   }
 
   function saveCachedIndex(index) {
@@ -274,129 +272,66 @@ export function apply(ctx, config) {
       const tmp = file + '.' + process.pid + '.tmp'
       writeFileSync(tmp, JSON.stringify(index), 'utf8')
       renameSync(tmp, file)
+      pruneStaleCaches()
     } catch (e) {
       log('warn', 'could not persist the docs index cache: ' + String((e && e.message) || e))
     }
   }
 
+  /**
+   * Index sources, best first:
+   *   1. the prebuilt index shipped in the package (no I/O beyond one .gz read),
+   *   2. a cache written by a previous process (upgrade-safe, version-keyed),
+   *   3. a fresh scan of the bundled pages (slow, but always correct).
+   * All three are validated against the tree's page count and byte total, so a
+   * stale artifact degrades to a rebuild instead of serving wrong answers.
+   */
   function buildIndex(root, source) {
-    const key = rootKey(root)
-    const cached = loadCachedIndex(root)
-    if (cached && rootIndexFreshEnough(cached, root)) {
-      return Object.assign({}, cached, { key, root, source, cached: true })
+    const manifest = docsManifest(root)
+
+    const bundled = loadBundledIndex()
+    if (indexMatchesTree(bundled, manifest)) {
+      return Object.assign({}, bundled, {
+        key: BUNDLED_INDEX_KEY, root, source, cached: true, origin: 'bundled-index',
+      })
     }
+
+    const cached = loadCachedIndex()
+    if (indexMatchesTree(cached, manifest)) {
+      return Object.assign({}, cached, {
+        key: BUNDLED_INDEX_KEY, root, source, cached: true, origin: 'disk-cache',
+      })
+    }
+
     const built = buildRootIndex(root, (msg) => log('info', msg))
-    built.key = key
+    built.key = BUNDLED_INDEX_KEY
     built.source = source
     built.cached = false
+    built.origin = 'fresh-scan'
     built.fingerprint = CACHE_FINGERPRINT
     saveCachedIndex(built)
     return built
   }
 
-  function rootIndexFreshEnough(index, root) {
-    if (!index || index.version !== INDEX_VERSION) return false
-    try {
-      const pages = listPages(root)
-      if (pages.length !== index.pageCount) return false
-      let latest = 0
-      for (const p of pages) if (p.mtime > latest) latest = p.mtime
-      return latest === index.latestMtime
-    } catch (e) {
-      return false
-    }
-  }
-
   /**
-   * Resolve which docs tree(s) to serve, in priority order:
-   *   1. an explicit tool argument,
-   *   2. the configured docsPath (may list several directories),
-   *   3. the session workspace and its parents,
-   *   4. conventional install locations.
-   */
-  /**
-   * Resolve which docs tree(s) to serve, in priority order:
-   *   1. an explicit tool argument (highest intent),
-   *   2. the configured docsPath (may list several directories),
-   *   3. the session workspace and its parents,
-   *   4. conventional install locations.
+   * Resolve the ONE documentation tree this plugin serves: the copy that ships
+   * inside the package.
    *
-   * A source only contributes when it actually contains a docs tree. An
-   * EXPLICIT argument that names no tree is deliberately authoritative: the
-   * caller asked for that path, so nothing is served and the tools explain
-   * instead of silently answering from an unrelated checkout. A stale
-   * configured path is a fact of life (the user moved the folder), so it falls
-   * through to the workspace/conventional tiers instead of disabling the tools.
+   * There is no probing and no override. Earlier versions resolved a tree from
+   * a `docsPath` setting, a per-call argument, the session workspace or a list
+   * of conventional install directories; all of that is gone by design, so the
+   * answer to "which docs do these tools describe?" is always "the ones this
+   * package version shipped".
    */
-  function resolveRoots(explicit, exec) {
-    const explicitList = parsePathList(explicit)
-    const tiers = [
-      ['argument', explicitList, true],
-      ['config', configuredPaths(), false],
-      ['workspace', workspaceCandidates(exec), false],
-      ['conventional', CONVENTIONAL_ROOTS, false],
-    ]
-    for (const [source, candidates, authoritative] of tiers) {
-      const found = []
-      const seen = new Set()
-      for (const candidate of candidates) {
-        if (!candidate) continue
-        let abs
-        try { abs = resolvePath(candidate) } catch (e) { continue }
-        if (!isDocsRoot(abs)) continue
-        // Deduplicate case-insensitively and across separators: the configured
-        // path and the session workspace routinely name the same directory
-        // ("D:/Godot/godot-docs-master" vs "D:\\Godot\\godot-docs-master").
-        const dedupKey = abs.replace(/\\/g, '/').toLowerCase()
-        if (seen.has(dedupKey)) continue
-        seen.add(dedupKey)
-        found.push({ root: abs, source })
-      }
-      if (found.length > 0) return { found, explicitFailed: false }
-      if (authoritative && candidates.length > 0) return { found: [], explicitFailed: true }
+  function resolveRoots() {
+    const root = BUNDLED_DOCS_ROOT
+    if (!isDocsRoot(root)) {
+      const reason = existsSync(root)
+        ? 'the bundled docs folder exists but is not a Godot documentation tree (classes/class_node.rst.txt is missing)'
+        : 'the bundled docs folder is missing'
+      return { found: [], diagnosis: reason + ' at ' + root }
     }
-    return { found: [], explicitFailed: false }
-  }
-
-  /**
-   * Candidate roots derived from "where this session is working".
-   *
-   * The session cwd (from the tool call's execution context) is the strongest
-   * signal, because it is where the agent's own file tools are rooted: a
-   * `godot-docs` checkout opened as the workspace is then found with no
-   * configuration at all. `sandboxPolicy.resolve({session})` gives the same
-   * boundary for the current call.
-   *
-   * The process cwd is deliberately NOT a candidate: in the desktop app the
-   * host process runs from the DSH profile directory
-   * (`%USERPROFILE%\.dsh\profiles\<name>`), and treating that as a workspace
-   * made every workspace-derived answer point at the profile instead of the
-   * session workspace.
-   */
-  function workspaceCandidates(exec) {
-    const out = []
-    const starts = []
-    const pushStart = (value) => {
-      if (typeof value === 'string' && value.trim().length > 0 && !starts.includes(value)) {
-        starts.push(value)
-      }
-    }
-    pushStart(sessionCwd(exec))
-    pushStart(policyWorkspaceRoot(exec))
-    pushStart(sessionWorkspaceFromEnvironment())
-    for (const start of starts) {
-      let dir = start
-      for (let depth = 0; depth < 5; depth++) {
-        out.push(dir)
-        for (const name of ['godot-docs', 'godot-docs-master', 'docs']) {
-          out.push(join(dir, name))
-        }
-        const parent = dirname(dir)
-        if (parent === dir) break
-        dir = parent
-      }
-    }
-    return out
+    return { found: [{ root, source: 'bundled' }], diagnosis: null }
   }
 
   /** The session cwd this plugin could see, for diagnostics. */
@@ -550,70 +485,57 @@ export function apply(ctx, config) {
     return null
   }
 
-  /** Lazily (re)build the root list; cheap when the signature is unchanged. */
-  function ensureRoots(explicit, exec) {
-    explicitPaths = explicit
-    try {
-      return ensureRootsInner(explicit, exec)
-    } finally {
-      explicitPaths = ''
-    }
-  }
-
-  function ensureRootsInner(explicit, exec) {
-    const { found: candidates, explicitFailed } = resolveRoots(explicit, exec)
-    explicitFailure = explicitFailed
-    const signature = candidates.map((c) => c.root.toLowerCase()).join('|') + (explicitFailed ? '|!explicit' : '')
-    if (signature === rootsSignature && roots.length > 0) return roots
+  /**
+   * Build (or reuse) the index for the bundled tree. The docs ship with the
+   * package, so this runs at most once per process and every later call reuses
+   * it; `force` exists only for godot_docs_status(refresh=true).
+   */
+  function ensureRoots(force) {
+    if (!force && roots.length > 0) return roots
+    const { found, diagnosis } = resolveRoots()
+    rootsDiagnosis = diagnosis
     const list = []
-    for (const candidate of candidates) {
-      const prev = roots.find((r) => r.root === candidate.root)
-      if (prev && prev.index) {
-        list.push(Object.assign({}, prev, { source: candidate.source }))
-        continue
-      }
+    for (const candidate of found) {
       try {
         const index = buildIndex(candidate.root, candidate.source)
         list.push({ root: candidate.root, key: index.key, index, source: candidate.source, error: null })
       } catch (e) {
-        list.push({ root: candidate.root, key: rootKey(candidate.root), index: null, source: candidate.source, error: String((e && e.message) || e) })
+        list.push({
+          root: candidate.root,
+          key: BUNDLED_INDEX_KEY,
+          index: null,
+          source: candidate.source,
+          error: String((e && e.message) || e),
+        })
       }
     }
     roots = list
-    rootsSignature = signature
     return roots
   }
 
-  function noDocsError(explicit, exec) {
-    const asked = parsePathList(explicit)
-    if (explicitFailure && asked.length > 0) {
-      return {
-        error: 'The docs_path argument does not point at a Godot documentation tree.',
-        docs_path: asked.join(', '),
-        hint: 'A docs tree is a directory containing classes/class_node.rst.txt (the godot-docs checkout or its .rst.txt export). Omit docs_path to use the configured/probed tree, or pin the right directory with godot_set_docs_path.',
-      }
-    }
+  /**
+   * The single failure every docs tool returns when the package's own `docs/`
+   * folder is missing or unreadable. There is no path to configure and no
+   * fallback tree, so the remedy is a reinstall, not a setting.
+   */
+  function noDocsError() {
     return {
-      error: 'No Godot documentation tree is available.',
-      hint: 'Point the plugin at the official docs sources with godot_set_docs_path (for example "D:/Godot/godot-docs-master"), or pass docs_path per call. A docs tree is a directory that contains classes/class_node.rst.txt.',
-      looked_for: [
-        'docs_path tool argument',
-        'docsPath plugin setting' + (configuredPaths().length ? ' (' + configuredPaths().join(', ') + ')' : ' (unset)'),
-        'the session workspace and its parents',
-        ...CONVENTIONAL_ROOTS,
-      ],
+      error: 'The built-in Godot documentation index is unavailable.',
+      bundled_docs_root: BUNDLED_DOCS_ROOT,
+      diagnosis: rootsDiagnosis || 'the bundled docs folder could not be indexed',
+      hint: 'This plugin ships its own copy of the official Godot documentation and never reads a local path, so there is nothing to configure. Reinstall the godot-docs plugin (its docs/ folder is part of the package), then call godot_docs_status(refresh=true).',
     }
   }
 
-  function withRoots(explicit, exec) {
-    const list = ensureRoots(explicit, exec).filter((r) => r.index)
+  function withRoots() {
+    const list = ensureRoots().filter((r) => r.index)
     if (list.length === 0) return null
     return list
   }
 
-  /** Search every known root and merge the ranked hits. */
-  function searchAll(query, opts, exec) {
-    const list = withRoots(opts.docsPath, exec)
+  /** Search the bundled tree and rank the hits. */
+  function searchAll(query, opts) {
+    const list = withRoots()
     if (!list) return null
     const perRoot = []
     for (const r of list) {
@@ -735,9 +657,9 @@ export function apply(ctx, config) {
     return out
   }
 
-  /** Pick the root that owns a relative page path (first match wins). */
-  function findDoc(rel, explicit, exec) {
-    const list = withRoots(explicit, exec)
+  /** Look up a relative page path in the bundled tree. */
+  function findDoc(rel) {
+    const list = withRoots()
     if (!list) return null
     const wanted = String(rel || '').trim().replace(/\\/g, '/')
     const options = [wanted, wanted + '.rst.txt', wanted.replace(/\.rst$/, '') + '.rst.txt']
@@ -848,11 +770,6 @@ function readSettingDoc(list, hit) {
   return { signature, text: body.join('\n') }
 }
 
-const DOCS_PATH_PARAM = {
-    type: 'string',
-    description: 'Optional Godot documentation source directory to use for this call (a directory containing classes/class_*.rst.txt). Defaults to the configured/probed docs tree.',
-  }
-
   function clampInt(value, min, max, fallback) {
     const n = Number(value)
     if (!Number.isFinite(n)) return fallback
@@ -869,7 +786,6 @@ const DOCS_PATH_PARAM = {
         query: { type: 'string', description: 'What to look for. A class or member name ("CharacterBody2D", "move_and_slide"), a concept ("tilemap collision", "input rebinding"), or a phrase.' },
         limit: { type: 'number', description: 'Maximum results (1-12, default 8).' },
         scope: { type: 'string', description: 'all (default) | classes | tutorials.' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['query'],
       timeoutMs: 60000,
@@ -880,9 +796,8 @@ const DOCS_PATH_PARAM = {
         const out = searchAll(query, {
           limit: clampInt(args.limit, 1, MAX_RESULTS, 8),
           scope,
-          docsPath: args.docs_path,
-        }, exec)
-        if (!out) return noDocsError(args.docs_path, exec)
+        })
+        if (!out) return noDocsError()
         if (out.results.length === 0) {
           out.hint = 'No page matched. Try fewer/different words, a bare class name, or scope "all".'
         }
@@ -899,7 +814,6 @@ const DOCS_PATH_PARAM = {
         start_line: { type: 'number', description: 'Optional 1-based first line (defaults to the page start, or the matched section/member line).' },
         end_line: { type: 'number', description: 'Optional 1-based last line. Capped so a single call cannot dump a whole 3000-line class page.' },
         max_chars: { type: 'number', description: 'Maximum characters of cleaned text to return (default 12000, max 40000).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['path'],
       timeoutMs: 60000,
@@ -919,10 +833,10 @@ const DOCS_PATH_PARAM = {
             args.section = args.section || frag.trim()
           }
         }
-        const found = findDoc(requested, args.docs_path, exec)
+        const found = findDoc(requested)
         if (!found) {
-          const err = noDocsError(args.docs_path, exec)
-          if (withRoots(args.docs_path, exec)) {
+          const err = noDocsError()
+          if (withRoots()) {
             err.error = 'No documentation page matches "' + requested + '".'
             err.hint = 'Use godot_docs_search to find the exact page path first (e.g. classes/class_scenetree).'
           }
@@ -989,7 +903,6 @@ const DOCS_PATH_PARAM = {
       properties: {
         class_name: { type: 'string', description: 'Class name, e.g. CharacterBody2D, Node, Tween, ProjectSettings (also accepts class_characterbody2d style).' },
         include_members: { type: 'boolean', description: 'Include the member map (default true). Set false for just inheritance/description.' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['class_name'],
       timeoutMs: 60000,
@@ -997,8 +910,8 @@ const DOCS_PATH_PARAM = {
         let cls = String(args.class_name || '').trim()
         if (cls.length === 0) return { error: 'class_name is required' }
         cls = cls.replace(/^class_/i, '').replace(/\.rst(\.txt)?$/i, '')
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         let found = null
         for (const r of list) {
           const resolved = resolveClass(r, cls)
@@ -1129,7 +1042,6 @@ const DOCS_PATH_PARAM = {
         class_name: { type: 'string', description: 'Owning class, e.g. CharacterBody2D.' },
         member: { type: 'string', description: 'Member name, e.g. move_and_slide, velocity, body_entered, NOTIFICATION_READY. A kind can be forced as "kind:name" (e.g. "signal:body_entered").' },
         max_chars: { type: 'number', description: 'Maximum characters of documentation text to return (default 6000).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['class_name', 'member'],
       timeoutMs: 60000,
@@ -1141,8 +1053,8 @@ const DOCS_PATH_PARAM = {
         const kindSplit = /^(property|method|signal|constant|enum|constructor|operator|theme_item|theme_color|annotation|private_method|private_property):(.+)$/i.exec(member)
         if (kindSplit) { kindFilter = kindSplit[1].toLowerCase(); member = kindSplit[2].trim() }
         member = member.replace(/\(\)$/, '')
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         let hit = null
         let declaredOn = null
         for (const r of list) {
@@ -1239,7 +1151,6 @@ const DOCS_PATH_PARAM = {
       properties: {
         member: { type: 'string', description: 'Member name, e.g. tween_property, body_entered, queue_free, size. A kind can be forced as "kind:name" (e.g. "signal:body_entered").' },
         limit: { type: 'number', description: 'Maximum classes to return (1-60, default 20).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['member'],
       timeoutMs: 60000,
@@ -1250,8 +1161,8 @@ const DOCS_PATH_PARAM = {
         const kindSplit = /^(property|method|signal|constant|enum|constructor|operator|theme_item|theme_color|annotation|private_method|private_property):(.+)$/i.exec(member)
         if (kindSplit) { kindFilter = kindSplit[1].toLowerCase(); member = kindSplit[2].trim() }
         member = member.replace(/\(\)$/, '')
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         const limit = clampInt(args.limit, 1, 60, 20)
         const hits = []
         let total = 0
@@ -1297,12 +1208,11 @@ const DOCS_PATH_PARAM = {
         prefix: { type: 'string', description: 'Key prefix to list, e.g. "physics/2d/" or "debug/gdscript/warnings/".' },
         path: { type: 'string', description: 'A project.godot file, or a project directory containing one, to validate.' },
         limit: { type: 'number', description: 'Maximum settings to list (1-200, default 50).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       timeoutMs: 60000,
       async execute(args, exec) {
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         const wanted = String(args.setting || '').trim()
         const prefix = String(args.prefix || '').trim()
         // `path` means what every other path argument means: relative entries
@@ -1444,7 +1354,6 @@ const DOCS_PATH_PARAM = {
         language: { type: 'string', description: 'Language filter: gdscript (default) | csharp | any | glsl | cpp | json | none.' },
         limit: { type: 'number', description: 'Maximum samples to return (1-8, default 3).' },
         scope: { type: 'string', description: 'all (default) | classes | tutorials.' },
-        docs_path: DOCS_PATH_PARAM,
       },
       required: ['query'],
       timeoutMs: 60000,
@@ -1454,8 +1363,8 @@ const DOCS_PATH_PARAM = {
         const language = String(args.language || 'gdscript').toLowerCase()
         const limit = clampInt(args.limit, 1, 8, 3)
         const scope = ['all', 'classes', 'tutorials'].includes(String(args.scope)) ? String(args.scope) : 'all'
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         const tokens = tokenize(query)
         const scored = []
         for (const r of list) {
@@ -1513,24 +1422,19 @@ const DOCS_PATH_PARAM = {
 
     defineTool({
       name: 'godot_docs_status',
-      description: 'Report which Godot documentation trees this plugin has indexed: path, engine version detected from the docs, page/class counts, index source (cache or fresh) and any resolution error. Use it to verify the docs tree is wired up before trusting other godot_docs_* results, or after the user moves the docs directory.',
+      description: 'Report the Godot documentation this plugin serves: the built-in docs tree bundled in the package, the engine version detected from it, page/class counts, whether the index came from the disk cache or a fresh scan, and any integrity error. The plugin ships its own documentation and has no docs path to configure, so this is a health check rather than a wiring step.',
       properties: {
-        docs_path: DOCS_PATH_PARAM,
-        refresh: { type: 'boolean', description: 'Rebuild the index even when the on-disk cache looks fresh.' },
+        refresh: { type: 'boolean', description: 'Rebuild the index from the bundled pages instead of reusing the disk cache.' },
       },
       timeoutMs: 120000,
-      async execute(args, exec) {
-        if (args.refresh === true) {
-          rootsSignature = ''
-          roots = []
-        }
-        const list = ensureRoots(args.docs_path, exec)
+      async execute(args) {
+        const list = ensureRoots(args.refresh === true)
         const payload = {
           plugin_version: PKG_VERSION,
           index_version: INDEX_VERSION,
-          configured_docs_path: configuredPaths(),
-          session_cwd: sessionCwd(exec),
-          probed_workspace_roots: workspaceCandidates(exec).filter((p, i, a) => a.indexOf(p) === i).slice(0, 8),
+          docs_source: 'bundled',
+          bundled_docs_root: BUNDLED_DOCS_ROOT,
+          configured_docs_path: null,
           roots: list.map((r) => ({
             root: r.root,
             source: r.source,
@@ -1539,60 +1443,14 @@ const DOCS_PATH_PARAM = {
             classes: r.index ? Object.keys(r.index.classes).length : null,
             member_owners: r.index ? Object.keys(r.index.anchors).length : null,
             size_mib: r.index ? Math.round(r.index.totalBytes / 104857.6) / 10 : null,
-            index_source: r.index ? (r.index.cached ? 'disk-cache' : 'fresh-scan') : null,
+            index_source: r.index ? (r.index.origin || (r.index.cached ? 'disk-cache' : 'fresh-scan')) : null,
             error: r.error,
           })),
         }
         if (list.length === 0) {
-          return Object.assign(payload, noDocsError(args.docs_path, exec))
+          return Object.assign(payload, noDocsError())
         }
         return payload
-      },
-    }),
-
-    defineTool({
-      name: 'godot_set_docs_path',
-      description: 'Persist the Godot documentation source directory into this plugin\'s configuration so every godot_docs_* tool uses it. Call this when the user tells you where their Godot documentation checkout lives. The path must exist and look like a Godot docs tree (a directory containing classes/class_node.rst.txt). On DSH >= 0.2 the value is written to the profile configuration and applies immediately; the same field is editable in the GUI (Plugins -> godot-docs card).',
-      properties: {
-        docs_path: { type: 'string', description: 'Absolute path to the Godot documentation source directory (the checkout that contains classes/, tutorials/, getting_started/).' },
-      },
-      required: ['docs_path'],
-      timeoutMs: 60000,
-      async execute(args, exec) {
-        const p = String(args.docs_path || '').trim()
-        if (p.length === 0) return { error: 'docs_path is required' }
-        if (!existsSync(p)) {
-          return { error: 'docs_path does not exist: "' + p + '". Ask the user for the path to their Godot docs checkout.' }
-        }
-        if (!isDocsRoot(p)) {
-          return {
-            error: '"' + p + '" does not look like a Godot documentation source tree.',
-            expected: 'a directory containing classes/class_node.rst.txt (the godot-docs repository checkout)',
-            seen: (() => {
-              try { return listPages(p).length + ' .rst.txt files found, but no classes/class_node.rst.txt' } catch (e) { return 'unreadable' }
-            })(),
-          }
-        }
-        if (docsWriter) {
-          try {
-            await docsWriter(p)
-          } catch (e) {
-            return { error: 'failed to save docs path: ' + String((e && e.message) || e) }
-          }
-          return { success: true, docs_path: p, persisted: 'profile-patch', note: 'Saved to this profile\'s plugin configuration and applied immediately.' }
-        }
-        if (docsScope) {
-          try {
-            await docsScope.update({ docsPath: p })
-          } catch (e) {
-            return { error: 'failed to save docs path: ' + String((e && e.message) || e) }
-          }
-          return { success: true, docs_path: p, persisted: 'settings', note: 'Saved to settings (hot-reloaded).' }
-        }
-        return {
-          error: 'no configuration service is available in this session, so the docs path cannot be persisted.',
-          hint: 'Ask the user to set it in the GUI (Plugins -> godot-docs -> the docs path field), to add `config: { docsPath: "' + p + '" }` to the `tool-godot-docs` row of the profile\'s cordis.patch.yml, or to pass docs_path per call.',
-        }
       },
     }),
 
@@ -1603,12 +1461,11 @@ const DOCS_PATH_PARAM = {
         topic: { type: 'string', description: 'Topic or alias, e.g. "gdscript-style", "naming", "style", "scene organization", "static typing", "exports", "autoloads", "signals", "warnings", "shader style", "performance", "thread-safe-apis", "i18n", "file paths", "c# differences", "editor plugins". Omit to list every known convention topic.' },
         query: { type: 'string', description: 'Alternative to topic: free-text search across the convention catalogue (e.g. "how should I organise scenes").' },
         limit: { type: 'number', description: 'Maximum entries when listing/searching (default: all topics when listing, 12 when searching; max 64).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       timeoutMs: 60000,
       async execute(args, exec) {
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         const available = (rel) => {
           for (const r of list) if (r.index.docs[rel]) return r
           return null
@@ -1738,12 +1595,11 @@ const DOCS_PATH_PARAM = {
         },
         extensions: { type: 'array', items: { type: 'string' }, description: 'Script extensions for paths scanning. Default: the project\'s own language - [".gd"], or [".cs"] for a C#-only project. Scenes and resources are always checked for directory paths.' },
         include_ok: { type: 'boolean', description: 'Include the resolved entries for valid symbols (default true).' },
-        docs_path: DOCS_PATH_PARAM,
       },
       timeoutMs: 120000,
       async execute(args, exec) {
-        const list = withRoots(args.docs_path, exec)
-        if (!list) return noDocsError(args.docs_path, exec)
+        const list = withRoots()
+        if (!list) return noDocsError()
         const symbols = []
         if (Array.isArray(args.symbols)) for (const s of args.symbols) symbols.push(String(s).trim())
         if (typeof args.code === 'string' && args.code.length > 0) {
@@ -2099,14 +1955,7 @@ const DOCS_PATH_PARAM = {
         return systemPrompt.section({
           name: 'godot-docs:authority',
           order: 160,
-          text: 'GODOT DOCUMENTATION (offline, authoritative) - This session has an indexed copy of the official Godot documentation, served by the godot_docs_* tools (godot_docs_search / godot_docs_class / godot_docs_member / godot_docs_find_member / godot_docs_get / godot_docs_code / godot_docs_conventions / godot_docs_project_search / godot_docs_project_settings / godot_docs_api_check / godot_docs_status). For ANY Godot API, class, node, method, signal, property, enum, enum value, node path, project setting or engine-concept question, consult these tools BEFORE answering from memory and before writing engine API calls: they describe the exact engine version this project uses, while your training data may describe Godot 3.x or an older 4.x. Cheap habits: godot_docs_search("move_and_slide") to find the page, godot_docs_class("CharacterBody2D") for the member map, enum values, ancestors and subclasses, godot_docs_member("CharacterBody2D","move_and_slide") for the exact signature/arguments/defaults (kind:enum lists every enum value), godot_docs_find_member("signal:body_entered") when you know the member but not its owner, godot_docs_code("tween position") for a canonical sample to adapt, godot_docs_conventions("naming") for the official style rules, godot_docs_project_search("velocity") for how this project already uses it, godot_docs_project_settings(setting="physics/2d/default_gravity") before writing a project setting, and godot_docs_api_check(symbols=[...]) or code=<GDScript> or paths=[<project dir>] to validate scripts AND .tscn/.tres scenes before handing code to the user. Quote the doc path (e.g. classes/class_characterbody2d) plus the line number when you rely on a fact, and say so when the docs do not cover something instead of inventing an API. / 中文：本会话已把 Godot 官方文档做成离线索引，由 godot_docs_* 工具提供。凡涉及 Godot 的 API、类、节点、方法、信号、属性、枚举及其取值、节点路径、项目设置或引擎概念，请先用这些工具核对再回答或写引擎调用：它们对应当前项目的引擎版本，而你的记忆可能停留在 Godot 3.x。常用：godot_docs_search 找页面、godot_docs_class 看成员表/枚举取值/祖先与子类、godot_docs_member 看精确签名与默认值、godot_docs_find_member 由成员名反查所属类、godot_docs_code 取官方示例、godot_docs_conventions 查官方规范、godot_docs_project_search 看本项目既有用法、godot_docs_project_settings 写项目设置前先核对键名、godot_docs_api_check 校验脚本与 .tscn/.tres 场景。引用时给出文档路径（如 classes/class_characterbody2d）与行号；文档没有覆盖的内容要说明，不要臆造 API。',
-        })
-      })
-      ctx.effect(function () {
-        return systemPrompt.section({
-          name: 'godot-docs:setup',
-          order: 161,
-          text: 'GODOT DOCS PATH - When a godot_docs_* tool reports that no documentation tree is available, do NOT search the filesystem for it and do NOT silently answer from memory. Ask the user where their Godot documentation checkout is (the godot-docs repository, a directory containing classes/class_node.rst.txt), then persist it with godot_set_docs_path. That tool writes the profile configuration and applies immediately on DSH >= 0.2; the same value is editable in the GUI on the Plugins -> godot-docs card, or by adding `config: { docsPath: ... }` to the `tool-godot-docs` row of the profile\'s cordis.patch.yml. A per-call docs_path argument also works. / 中文：若 godot_docs_* 工具报「没有可用文档目录」，不要自行在磁盘上搜索，也不要默默凭记忆回答。请询问用户的 Godot 文档仓库位置（含 classes/class_node.rst.txt 的目录），再用 godot_set_docs_path 保存：DSH ≥ 0.2 上会写入 profile 配置并立即生效，同一数值可在 GUI 的 Plugins → godot-docs 卡片编辑，或写在 profile cordis.patch.yml 的 `tool-godot-docs` 行 config 里；也可按次传 docs_path。',
+          text: 'GODOT DOCUMENTATION (offline, authoritative, built in) - The godot-docs plugin SHIPS the official Godot documentation for this engine version inside its own package; these tools index those bundled pages and never read a local docs directory, so there is no docs path to configure or repair. Served by the godot_docs_* tools (godot_docs_search / godot_docs_class / godot_docs_member / godot_docs_find_member / godot_docs_get / godot_docs_code / godot_docs_conventions / godot_docs_project_search / godot_docs_project_settings / godot_docs_api_check / godot_docs_status). For ANY Godot API, class, node, method, signal, property, enum, enum value, node path, project setting or engine-concept question, consult these tools BEFORE answering from memory and before writing engine API calls: they describe the exact engine version this project uses, while your training data may describe Godot 3.x or an older 4.x. Cheap habits: godot_docs_search("move_and_slide") to find the page, godot_docs_class("CharacterBody2D") for the member map, enum values, ancestors and subclasses, godot_docs_member("CharacterBody2D","move_and_slide") for the exact signature/arguments/defaults (kind:enum lists every enum value), godot_docs_find_member("signal:body_entered") when you know the member but not its owner, godot_docs_code("tween position") for a canonical sample to adapt, godot_docs_conventions("naming") for the official style rules, godot_docs_project_search("velocity") for how this project already uses it, godot_docs_project_settings(setting="physics/2d/default_gravity") before writing a project setting, and godot_docs_api_check(symbols=[...]) or code=<GDScript> or paths=[<project dir>] to validate scripts AND .tscn/.tres scenes before handing code to the user. Quote the doc path (e.g. classes/class_characterbody2d) plus the line number when you rely on a fact, and say so when the docs do not cover something instead of inventing an API. / 中文：本插件已内置 Godot 官方文档的离线索引（文档随插件包分发，不读取本地路径），由 godot_docs_* 工具提供。凡涉及 Godot 的 API、类、节点、方法、信号、属性、枚举及其取值、节点路径、项目设置或引擎概念，请先用这些工具核对再回答或写引擎调用：它们对应当前项目的引擎版本，而你的记忆可能停留在 Godot 3.x。常用：godot_docs_search 找页面、godot_docs_class 看成员表/枚举取值/祖先与子类、godot_docs_member 看精确签名与默认值、godot_docs_find_member 由成员名反查所属类、godot_docs_code 取官方示例、godot_docs_conventions 查官方规范、godot_docs_project_search 看本项目既有用法、godot_docs_project_settings 写项目设置前先核对键名、godot_docs_api_check 校验脚本与 .tscn/.tres 场景。引用时给出文档路径（如 classes/class_characterbody2d）与行号；文档没有覆盖的内容要说明，不要臆造 API。',
         })
       })
       ctx.effect(function () {
@@ -2129,7 +1978,7 @@ const DOCS_PATH_PARAM = {
     const timer = optionalService('timer')
     if (timer && typeof timer.timeout === 'function') {
       timer.timeout(() => {
-        try { ensureRoots(undefined) } catch (e) {}
+        try { ensureRoots() } catch (e) {}
       }, 1500)
     }
   } catch (e) {}

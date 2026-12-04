@@ -8,3 +8,7 @@
 *.webp binary
 *.ogg binary
 *.wav binary
+
+# The prebuilt documentation index is a gzip blob: never normalise or diff it.
+data/docs-index.json.gz binary
+*.gz binary -diff

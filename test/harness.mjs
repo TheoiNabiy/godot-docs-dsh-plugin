@@ -2,29 +2,38 @@
  * Local harness for the godot-docs DSH plugin.
  *
  * Boots the plugin with a stub DSH context (tools registry, system prompt,
- * logger) and exercises every tool against a real documentation tree. All
- * fixtures live in the OS temp directory, so nothing here reads or writes a user
- * project.
+ * logger) and exercises every tool against the documentation tree the package
+ * SHIPS (`../docs`). All fixtures live in the OS temp directory, so nothing here
+ * reads or writes a user project.
  *
  * Usage:
- *   node test/run.mjs [docsRoot] [--quiet]
+ *   node test/run.mjs [--quiet]
  */
 
 import assert from 'node:assert/strict'
 import { existsSync, mkdirSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { apply as applyPlugin, name as pluginName, Config } from '../plugin/godot-docs.mjs'
+import { fileURLToPath } from 'node:url'
+import * as godotDocs from '../plugin/godot-docs.mjs'
 import { findProjectRoot } from '../plugin/project-source.mjs'
+
+const { apply: applyPlugin, name: pluginName } = godotDocs
 
 const args = process.argv.slice(2)
 const quiet = args.includes('--quiet')
-const docsRoot = args.find((a) => !a.startsWith('--')) || 'D:/Godot/godot-docs-master'
+
+/**
+ * The docs tree under test is the one the package ships. The harness accepts no
+ * docs-root argument on purpose: the plugin has no such thing to configure, and
+ * a test that took one would hide a regression back to local paths.
+ */
+const docsRoot = fileURLToPath(new URL('../docs', import.meta.url))
 
 const TOOLS = [
   'godot_docs_search', 'godot_docs_get', 'godot_docs_class', 'godot_docs_member',
   'godot_docs_find_member', 'godot_docs_project_settings', 'godot_docs_code',
-  'godot_docs_status', 'godot_set_docs_path', 'godot_docs_conventions',
+  'godot_docs_status', 'godot_docs_conventions',
   'godot_docs_project_search', 'godot_docs_api_check',
 ]
 
@@ -238,15 +247,15 @@ function makeContext(workspaceRoot) {
   return { ctx, registered, sections }
 }
 
-if (!existsSync(docsRoot)) {
-  console.error('docs root not found: ' + docsRoot)
+if (!existsSync(join(docsRoot, 'classes', 'class_node.rst.txt'))) {
+  console.error('bundled docs tree not found (did the package ship docs/?): ' + docsRoot)
   process.exit(2)
 }
 
 const fixture = buildFixture()
-console.log('godot-docs harness — plugin ' + pluginName + ', docs root ' + docsRoot)
-const { ctx, registered, sections } = makeContext()
-applyPlugin(ctx, { docsPath: docsRoot })
+console.log('godot-docs harness — plugin ' + pluginName + ', bundled docs ' + docsRoot)
+const { ctx, registered, sections } = makeContext(fixture)
+applyPlugin(ctx)
 
 async function call(tool, toolArgs, exec) {
   const def = registered.get(tool)
@@ -260,17 +269,29 @@ async function call(tool, toolArgs, exec) {
 
 async function main() {
   console.log('\n[registration]')
-  check('exports a name and a Config schema', () => {
+  check('exports a name and NO Config: there is nothing to configure', () => {
     assert.equal(pluginName, 'godot-docs')
-    assert.ok(Config !== undefined)
+    assert.equal(godotDocs.Config, undefined, 'a Config export would reintroduce a docs path setting')
+    assert.deepEqual(Object.keys(godotDocs).sort(), ['apply', 'inject', 'name'])
   })
   check('registers exactly the expected tools', () => {
     assert.deepEqual([...registered.keys()].sort(), [...TOOLS].sort())
   })
+  check('no tool takes a docs path parameter', () => {
+    for (const [tool, def] of registered) {
+      for (const key of Object.keys(def.parameters)) {
+        assert.ok(!/docs?_path/i.test(key), tool + ' exposes a docs path parameter: ' + key)
+      }
+    }
+    assert.ok(!registered.has('godot_set_docs_path'), 'the set-docs-path tool must be gone')
+  })
   check('registers the prompt sections, including conventions', () => {
-    assert.ok(sections.length >= 3, 'sections: ' + sections.map((s) => s.name).join(','))
+    assert.ok(sections.length >= 2, 'sections: ' + sections.map((s) => s.name).join(','))
     for (const s of sections) assert.ok(typeof s.text === 'string' && s.text.length > 100)
     assert.ok(sections.some((s) => s.name === 'godot-docs:conventions'))
+    // The old setup section told the agent to ask for a docs checkout; with the
+    // docs bundled there is no setup to describe.
+    assert.ok(!sections.some((s) => s.name === 'godot-docs:setup'), 'stale setup section')
   })
   check('every tool parameter carries a type', () => {
     for (const [name, def] of registered) {
@@ -282,11 +303,20 @@ async function main() {
 
   console.log('\n[lookup: index and search]')
   const status = await call('godot_docs_status', {})
-  check('status indexes the docs tree and detects its version', () => {
-    assert.ok(status.roots.length >= 1)
+  check('status reports the bundled docs tree and detects its version', () => {
+    assert.equal(status.docs_source, 'bundled')
+    assert.equal(status.configured_docs_path, null, 'no docs path may be reported as configured')
+    assert.equal(status.roots.length, 1)
     const r = status.roots[0]
-    assert.ok(r.pages > 1000 && r.classes > 900, JSON.stringify(r))
+    assert.equal(r.source, 'bundled')
+    assert.equal(r.root, docsRoot, 'the index must be built from the packaged docs')
+    assert.ok(r.pages > 1500, 'pages: ' + r.pages)
+    assert.ok(r.classes > 1000, 'classes: ' + r.classes)
     assert.match(String(r.docs_version), /^\d+\.\d+$/)
+    // The shipped artifact must be present AND in sync with docs/, otherwise the
+    // plugin silently falls back to an 18-second scan. `npm run build:index`
+    // regenerates it after any docs/ change.
+    assert.equal(r.index_source, 'bundled-index', 'stale or missing data/docs-index.json.gz — run `npm run build:index`')
   })
   const searchMember = await call('godot_docs_search', { query: 'move_and_slide', limit: 4 })
   check('a member-name query ranks its class page first and anchors on the member', () => {
@@ -495,19 +525,34 @@ async function main() {
     assert.equal(summary.project_root, fixture)
   })
 
-  console.log('\n[degradation]')
-  const { ctx: ctx2, registered: reg2 } = makeContext()
-  applyPlugin(ctx2, { docsPath: '' })
-  const noDocs = await reg2.get('godot_docs_status').execute({ docs_path: 'D:/definitely/not/here' }, {})
-  check('a bogus docs_path yields no roots and guidance', () => {
-    assert.equal(noDocs.roots.length, 0, 'must not fall back to other docs: ' + JSON.stringify(noDocs.roots))
-    assert.ok(typeof noDocs.error === 'string' && typeof noDocs.hint === 'string')
+  console.log('\n[built in, not local]')
+  // The whole point of this release: an installation carries its own
+  // documentation. Stale configuration from <= 0.3.x must be inert, and no
+  // filesystem location on this machine may influence what gets served.
+  const { ctx: ctx2, registered: reg2 } = makeContext(fixture)
+  applyPlugin(ctx2, { docsPath: 'D:/definitely/not/here', extra: 'ignored' })
+  const staleConfigStatus = await reg2.get('godot_docs_status').execute({}, {})
+  check('a leftover docsPath config is ignored and the bundled docs still serve', () => {
+    assert.ok(staleConfigStatus.roots.length === 1, JSON.stringify(staleConfigStatus.roots))
+    assert.equal(staleConfigStatus.roots[0].source, 'bundled')
+    assert.equal(staleConfigStatus.roots[0].root, docsRoot)
+    assert.equal(staleConfigStatus.configured_docs_path, null)
   })
-  const noDocsSearch = await reg2.get('godot_docs_search').execute({ docs_path: 'D:/definitely/not/here', query: 'Node' }, {})
-  check('tools fail softly without docs', () => assert.ok(typeof noDocsSearch.error === 'string'))
-  const persisted = await reg2.get('godot_set_docs_path').execute({ docs_path: 'D:/definitely/not/here' }, {})
-  check('a nonexistent docs path is rejected', () => {
-    assert.match(String(persisted.error), /does not exist/)
+  const staleConfigSearch = await reg2.get('godot_docs_search').execute({ query: 'CharacterBody2D', limit: 1 }, {})
+  check('search works from a config that names a nonexistent path', () => {
+    assert.ok(staleConfigSearch.results.length > 0, JSON.stringify(staleConfigSearch))
+  })
+  check('the docs tools expose no way to point at another directory', () => {
+    for (const [tool, def] of reg2) {
+      for (const key of Object.keys(def.parameters)) {
+        assert.ok(!/docs?_path/i.test(key), tool + ' exposes ' + key)
+      }
+    }
+  })
+  check('the bundled tree is complete on disk', () => {
+    assert.ok(existsSync(join(docsRoot, 'classes', 'class_node.rst.txt')))
+    assert.ok(existsSync(join(docsRoot, 'tutorials')))
+    assert.ok(existsSync(join(docsRoot, 'index.rst.txt')))
   })
 
   console.log('\n' + (failures === 0

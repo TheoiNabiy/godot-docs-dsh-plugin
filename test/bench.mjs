@@ -1,12 +1,12 @@
 /**
  * Benchmark for the godot-docs plugin: index build cost, cache reload cost, and
- * search latency across the real documentation tree.
+ * search latency across the bundled documentation tree.
  *
- * Usage: node test/bench.mjs [docsRoot] [queries...]
+ * Usage: node test/bench.mjs [--bundled|docsRoot] [queries...]
  */
 
 import { register } from 'node:module'
-import { pathToFileURL } from 'node:url'
+import { fileURLToPath, pathToFileURL } from 'node:url'
 import { performance } from 'node:perf_hooks'
 
 register('./hooks.mjs', pathToFileURL(import.meta.filename))
@@ -14,8 +14,10 @@ register('./hooks.mjs', pathToFileURL(import.meta.filename))
 const { buildRootIndex, listPages } = await import('../plugin/docs-index.mjs')
 const { searchRoot } = await import('../plugin/docs-search.mjs')
 
-const root = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : 'D:/Godot/godot-docs-master'
-const queries = process.argv.slice(3)
+/** Default target is the docs this package ships; an explicit path still works for experiments. */
+const bundledRoot = fileURLToPath(new URL('../docs', import.meta.url))
+const root = process.argv[2] && !process.argv[2].startsWith('--') ? process.argv[2] : bundledRoot
+const queries = process.argv.slice(root === bundledRoot ? 2 : 3)
 const defaultQueries = [
   'move_and_slide',
   'how to connect a signal from code',

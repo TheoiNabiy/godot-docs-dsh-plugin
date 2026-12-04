@@ -1,26 +1,34 @@
 # godot-docs — offline Godot documentation tools for DSH
 
-A [DSH](https://github.com/deepseek-ai) (DeepSeek Harness) plugin that turns a local
-checkout of the **official Godot documentation** into agent tools. Instead of relying on
+A [DSH](https://github.com/deepseek-ai) (DeepSeek Harness) plugin that **ships the official
+Godot documentation inside the package** and exposes it as agent tools. Instead of relying on
 model memory (which is usually Godot 3.x or an older 4.x), the agent answers Godot API and
-engine questions from the documentation that matches the project's engine build, and quotes
-the page and line it used.
+engine questions from the documentation bundled with the plugin, and quotes the page and line
+it used.
+
+Nothing else has to be installed or configured: there is no docs checkout to clone, no
+`docsPath` setting, and no directory on your machine is ever read for documentation. Installing
+the bundle *is* the setup, and every machine running the same plugin version answers from
+byte-for-byte identical docs.
 
 > Repository: <https://github.com/TheoiNabiy/godot-docs-dsh-plugin> · 中文文档见
 > [README.zh-CN.md](README.zh-CN.md)
 
 ```
-docs tree ──▶ index (classes, members, body tokens) ──▶ godot_docs_* tools ──▶ the agent
+plugin package ──▶ docs/ (1 597 pages, 32 MiB) + data/docs-index.json.gz ──▶ godot_docs_* tools ──▶ the agent
 ```
 
 ## Why
 
-* **Correct version, not remembered version.** The docs in the tree are the authority for
-  this project. The plugin detects the documented revision (e.g. `4.7`) and reports it.
+* **Correct version, not remembered version.** The bundled docs are the authority for this
+  engine version. The plugin detects the documented revision (e.g. `4.7`) and reports it.
 * **Exact signatures, not paraphrases.** `godot_docs_member("CharacterBody2D","move_and_slide")`
   returns the real signature, defaults, flags and description, with the file line.
-* **Cheap to consult.** Search is 25–90 ms per query over 1 600 pages / 32 MiB of RST.
-* **Offline.** No network access at any point; the docs tree is indexed from disk.
+* **Cheap to consult.** Search is 25–90 ms per query over 1 600 pages / 32 MiB of RST, and the
+  shipped index means the first call after an install is instant.
+* **Self-contained and offline.** The documentation travels with the plugin; no network access
+  and no local docs directory are involved at any point.
+* **Reproducible.** Same plugin version ⇒ same docs, on every machine and in CI.
 
 ## Tools
 
@@ -36,12 +44,12 @@ docs tree ──▶ index (classes, members, body tokens) ──▶ godot_docs_*
 | `godot_docs_conventions` | The official Godot **conventions** for a topic (GDScript style, project/scene organisation, static typing, exports, autoloads, signals, warnings, C# style and API differences, shader style, file paths, i18n, performance, threads, editor plugins, …) together with the page that defines it |
 | `godot_docs_project_search` | Literal/regex search over the **current project's own sources** — see how an API is already used, find every call site, check whether a recommended pattern is followed |
 | `godot_docs_api_check` | Validate identifiers (`Class`, `Class.member`), a pasted GDScript/C# snippet, or **whole project directories** — scripts *and* `.tscn`/`.tres` scenes and resources — reporting use sites (`file:line`) for names that do not exist in this docs version |
-| `godot_docs_status` | Which docs trees are indexed, the detected docs version, page/class counts, cache state, probes and resolution errors |
-| `godot_set_docs_path` | Persist the docs tree location into the plugin configuration (applies immediately) |
+| `godot_docs_status` | Health check for the built-in docs: the bundled tree, detected docs version, page/class counts, whether the index came from the shipped artifact, the disk cache or a fresh scan, and any integrity error |
+| ~~`godot_set_docs_path`~~ | **Removed in 0.4.0** — there is no docs path to set any more |
 
-The plugin also installs three system-prompt sections, so an agent in this session knows to
-consult the docs first, how to wire up the docs path, and — importantly — to follow the
-engine's own conventions rather than another engine's habits or remembered advice.
+The plugin also installs two system-prompt sections, so an agent in this session knows to
+consult the built-in docs first and — importantly — to follow the engine's own conventions
+rather than another engine's habits or remembered advice.
 
 ## Conventions, not just API
 
@@ -143,52 +151,51 @@ then boot the profile. The bundle layer registers the row:
       name: godot-docs
 ```
 
-The docs tree can also be pinned in the profile's `cordis.patch.yml` (or via
-`godot_set_docs_path`, or the `docsPath` field on the plugin card):
+That is the whole installation: no docs checkout, no config block, no GUI field. A `config: {
+docsPath: ... }` block left over from ≤ 0.3.x is ignored rather than honoured, so an upgrade
+does not break and does not start reading a local path again.
 
-```yaml
-- id: tool-godot-docs
-  name: godot-docs
-  config:
-    docsPath: D:\Godot\godot-docs-master
-```
+## The documentation is built in
 
-## Where the docs come from
+`docs/` inside the package is the official Godot documentation sources (`classes/`,
+`tutorials/`, `getting_started/`, …) for the engine version this release targets. `docs/` is
+the only source the tools ever read, and it is resolved from the plugin module's own URL —
+never from a setting, a tool argument, the workspace, or a conventional install directory.
 
-Any of these works, and the first one that resolves wins:
-
-1. the `docs_path` argument on a tool call,
-2. the configured `docsPath` (several trees may be listed, separated by `;` or newlines),
-3. the session workspace and its parents (so a docs checkout opened as the workspace is
-   picked up with no configuration at all),
-4. conventional locations (`~/godot-docs`, `~/Documents/godot-docs`, `C:/godot/godot-docs`,
-   `/usr/local/share/godot-docs`, `/opt/godot-docs`).
-
-A directory qualifies as a docs tree when it contains `classes/class_node.rst.txt` — i.e.
-the `godot-docs` repository checkout, or the same tree exported as `*.rst.txt`. An explicit
-`docs_path` that names no tree is deliberately authoritative: the tools explain instead of
-silently answering from an unrelated checkout.
+Version 0.3.x and earlier resolved a tree from `docs_path` / `docsPath` / workspace probing /
+conventional locations. All of that resolution code is gone; `godot_docs_status` reports
+`docs_source: "bundled"` and `configured_docs_path: null` to make that explicit.
 
 ## Index and cache
 
-The first tool call builds the index (~2.5 s for 1 600 pages): per-page metadata (title,
-inherited classes, description, headings, plain-text length), every `.. _class_X_method_y:`
-member anchor, and a body-token inverted index. It is then persisted as JSON
-(`~/.dsh/godot-docs-cache/index-<hash>.json`, ~18 MiB) and revalidated by page count +
-newest mtime, so later sessions load it in ~70 ms. If no cache location is writable, the
-index is simply rebuilt per process and everything keeps working.
+`data/docs-index.json.gz` is a prebuilt index of `docs/` (3.5 MiB gzipped, 30 MiB of JSON:
+per-page metadata, every `.. _class_X_method_y:` member anchor, the inherited-member map, and
+the body-token inverted index). It is what makes the first call after an install instant
+instead of an 18-second scan, and it removes any dependency on a writable cache directory.
 
-## Configuration
+The index is trusted only when it matches the pages on disk (page count + total byte size), so a
+stale artifact degrades to a rebuild instead of wrong answers. If `data/` is missing — a git
+checkout that skipped it, a source tree edited without regenerating — the plugin falls back to
+`~/.dsh/godot-docs-cache/index-<hash>.json` and then to a fresh scan. Rebuild the artifact after
+changing `docs/`:
 
-| Field | Type | Meaning |
-| --- | --- | --- |
-| `docsPath` | string | Docs tree(s) to index. Volatile on DSH ≥ 0.2, so the GUI form edits it in place. |
+```bash
+npm run build:index
+```
+
+`npm test` fails if the shipped artifact is out of sync.
+
+## No configuration
+
+The plugin exports no `Config`: nothing to fill in, and no field on the plugin card. The
+cache directory (`~/.dsh/godot-docs-cache`) is an optimisation only — if it is not writable,
+the shipped index is still used and everything works.
 
 ## Indexed data
 
-Everything the tools answer comes from one index built out of the docs tree on first use
-(~2.5 s for 1 600 pages) and cached as JSON (`~/.dsh/godot-docs-cache/index-<hash>.json`,
-~30 MiB, reloaded in ~170 ms):
+Everything the tools answer comes from one index of the bundled `docs/` tree — shipped as
+`data/docs-index.json.gz` (parsed in ~0.3 s) and rebuilt from the pages when the artifact does
+not match them:
 
 * per-page metadata: title, inheritance chain, description, section headings, plain-text length;
 * **25 340 member anchors** over 1 078 classes (properties, methods, signals, constants,
@@ -199,19 +206,21 @@ Everything the tools answer comes from one index built out of the docs tree on f
 * a body-token inverted index for search.
 
 Two lookups are derived on demand instead of being stored, because they cost ~20 ms and would
-otherwise grow the cache: the **reverse member index** (`godot_docs_find_member`) and the
+otherwise grow the index: the **reverse member index** (`godot_docs_find_member`) and the
 **subclass map** (`godot_docs_class`).
 
 ## Development
 
 ```bash
-node test/run.mjs [docsRoot]   # 39-check harness: registers tools, exercises every tool
-node test/bench.mjs [docsRoot] # index build / cache / search timings
+node test/run.mjs      # 41-check harness: registration, every tool, built-in guarantees
+node test/bench.mjs    # index build / cache / search timings against the bundled docs
+npm run build:index    # regenerate data/docs-index.json.gz after changing docs/
 ```
 
-`test/node_modules` holds minimal stubs for `@deepseek-ai/dsh-tools` and
-`@deepseek-ai/schemastery`, and `test/hooks.mjs` redirects those two imports so the plugin
-can be booted outside the harness.
+The harness takes no docs-root argument on purpose — a test that accepted one would hide a
+regression back to local paths. `test/node_modules` holds a minimal stub for
+`@deepseek-ai/dsh-tools`, and `test/hooks.mjs` redirects that import so the plugin can be
+booted outside DSH.
 
 ## License
 
