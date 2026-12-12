@@ -61,7 +61,7 @@ npm run build:index
 ## 开发
 
 ```bash
-npm test               # 41 项检查：注册、逐工具调用、内置性保证
+npm test               # 42 项检查：注册、逐工具调用、内置性保证
 npm run build:index    # 由 docs/ 重新生成 data/docs-index.json.gz
 node test/bench.mjs    # 索引构建与检索耗时
 ```

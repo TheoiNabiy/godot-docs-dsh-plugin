@@ -460,6 +460,12 @@ async function main() {
     const signal = analysed.missing.find((m) => m.symbol === 'CharacterBody2D.readyy')
     assert.equal(signal.uses[0].via, 'signal connection')
   })
+  const scriptsOnly = await call('godot_docs_api_check', { paths: [join(fixture, 'scripts')], include_ok: false })
+  check('a directory scopes api_check to that directory', () => {
+    assert.ok(scriptsOnly.checked >= 1, JSON.stringify(scriptsOnly))
+    assert.ok(scriptsOnly.missing.some((m) => m.symbol === 'Input.is_action_pressed_forever'), JSON.stringify(scriptsOnly.missing))
+    assert.ok(!scriptsOnly.missing.some((m) => m.symbol === 'CharacterBody2D.max_healt'), 'scene mistake leaked into a scripts-only scan')
+  })
   const projectSettings = await call('godot_docs_project_settings', { path: fixture })
   check('project.godot validation flags only the planted settings', () => {
     assert.deepEqual(projectSettings.undocumented.map((u) => u.key).sort(), [

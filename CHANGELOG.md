@@ -1,5 +1,26 @@
 # Changelog
 
+## 0.5.0
+
+**Smaller, scoped tool results.** The docs are unchanged; the calls now return
+the part of them the agent actually reads.
+
+- **`godot_docs_api_check` respects the paths it is given.** A directory entry
+  now scans that directory (and its files), not the whole containing project,
+  so checking `scripts/craft` no longer reports unrelated files in `tools/`
+  or `ui/theme`. Use the project root, a file list, or explicit symbols when
+  you do want the wider view.
+- **`godot_docs_api_check` renders a summary.** The rendered result shows the
+  counts, one line per missing/unresolved symbol, deduplicated use sites, and
+  the note; the full JSON remains available for programmatic consumers.
+- **`godot_docs_search` renders compactly.** Results show `rel#Lstart-Lend`,
+  title and a short excerpt, without repeating the absolute docs root, scores
+  and index metadata on every row.
+- **`godot_docs_class` renders compactly.** It prints ancestry, counts, member
+  names and a few enum values; per-member signatures stay one
+  `godot_docs_member` call away.
+- **Tests** continue to pass (42 checks).
+
 ## 0.4.0
 
 **The documentation is now part of the artifact.** This release removes every path

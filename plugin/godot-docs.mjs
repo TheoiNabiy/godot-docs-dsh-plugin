@@ -703,7 +703,7 @@ export function apply(ctx) {
       parameters,
       output: {
         schema: { type: 'object', additionalProperties: true },
-        render: (_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 1) }],
+        render: opt.render || ((_args, value) => [{ type: 'text', text: JSON.stringify(value, null, 1) }]),
       },
       execute: async (args, exec) => {
         try {
@@ -782,6 +782,91 @@ function readSettingDoc(list, hit) {
 
   // ── tools ────────────────────────────────────────────────────────────────
 
+  const textBlock = (value) => [{ type: 'text', text: value }]
+
+  function clip(value, max) {
+    const text = String(value === null || value === undefined ? '' : value).replace(/\s+/g, ' ').trim()
+    return text.length <= max ? text : text.slice(0, max - 1) + '…'
+  }
+
+  function uniqueUses(uses) {
+    const seen = new Set()
+    const out = []
+    for (const use of Array.isArray(uses) ? uses : []) {
+      const key = `${use.file}:${use.line}`
+      if (seen.has(key)) continue
+      seen.add(key)
+      out.push(use)
+    }
+    return out
+  }
+
+  function renderSearch(_args, value) {
+    if (!value || value.error) return textBlock('error: ' + ((value && value.error) || 'search failed'))
+    const rows = Array.isArray(value.results) ? value.results : []
+    if (rows.length === 0) return textBlock(value.hint || 'No page matched.')
+    const lines = []
+    for (const item of rows.slice(0, 5)) {
+      const location = item.rel || item.path || item.title || ''
+      const span = item.line
+        ? `#L${item.line}-L${item.end_line || item.line}`
+        : ''
+      lines.push(`${location}${span} — ${item.title || ''}`.trim())
+      if (item.excerpt) lines.push('  ' + clip(item.excerpt, 240))
+    }
+    if (rows.length > 5) lines.push(`… ${rows.length - 5} more result(s); raise limit or read one with godot_docs_get.`)
+    if (value.hint) lines.push(value.hint)
+    return textBlock(lines.join('\n'))
+  }
+
+  function renderClass(_args, value) {
+    if (!value || value.error) return textBlock('error: ' + ((value && value.error) || 'class lookup failed'))
+    const lines = [value.class + (value.title && value.title !== value.class ? ` — ${value.title}` : '')]
+    if (value.inherits && value.inherits.length > 0) lines.push('inherits: ' + value.inherits.join(' < '))
+    if (value.subclass_count) lines.push(`subclasses: ${value.subclass_count}`)
+    if (value.description) lines.push(clip(value.description, 500))
+    if (value.member_counts) {
+      lines.push('members: ' + Object.entries(value.member_counts).map(([kind, count]) => `${kind} ${count}`).join(', '))
+    }
+    if (value.members) {
+      for (const [kind, names] of Object.entries(value.members)) {
+        if (kind.endsWith('_lines') || !Array.isArray(names) || names.length === 0) continue
+        const shown = names.slice(0, 20)
+        lines.push(`${kind}: ${shown.join(', ')}${names.length > shown.length ? ` …+${names.length - shown.length}` : ''}`)
+      }
+    }
+    if (value.enums) {
+      for (const [name, entry] of Object.entries(value.enums).slice(0, 2)) {
+        const values = Array.isArray(entry.values) ? entry.values.slice(0, 8) : []
+        if (values.length > 0) lines.push(`enum ${name}: ` + values.map((v) => `${v.name}=${v.value}`).join(', '))
+      }
+    }
+    if (value.member_hint) lines.push(value.member_hint)
+    return textBlock(lines.join('\n'))
+  }
+
+  function renderApiCheck(_args, value) {
+    if (!value || value.error) return textBlock('error: ' + ((value && value.error) || 'api check failed'))
+    const lines = [
+      `checked ${value.checked}: ${value.valid_count} valid, ${value.missing_count} missing, ${value.unresolved_count} unresolved`,
+    ]
+    if (Array.isArray(value.project) && value.project.length > 0) {
+      lines.push('scope: ' + value.project.map((entry) => entry.path || '').filter(Boolean).join(', '))
+    }
+    const bad = [...(value.missing || []), ...(value.unresolved_owner || [])]
+    const limit = 8
+    for (const item of bad.slice(0, limit)) {
+      const uses = uniqueUses(item.uses)
+      const where = uses.slice(0, 2).map((use) => `${use.file}:${use.line}`).join(', ')
+      const reason = clip(item.reason || item.detail || '', 180)
+      lines.push(`• ${item.symbol} — ${reason}${where ? ` @ ${where}` : ''}`)
+    }
+    if (bad.length > limit) lines.push(`… ${bad.length - limit} more; narrow the paths or pass explicit symbols.`)
+    if (bad.length === 0) lines.push('No undocumented API use found.')
+    if (value.note) lines.push(clip(value.note, 240))
+    return textBlock(lines.join('\n'))
+  }
+
   const defs = [
     defineTool({
       name: 'godot_docs_search',
@@ -792,6 +877,7 @@ function readSettingDoc(list, hit) {
         scope: { type: 'string', description: 'all (default) | classes | tutorials.' },
       },
       required: ['query'],
+      render: renderSearch,
       timeoutMs: 60000,
       async execute(args, exec) {
         const query = String(args.query || '').trim()
@@ -909,6 +995,7 @@ function readSettingDoc(list, hit) {
         include_members: { type: 'boolean', description: 'Include the member map (default true). Set false for just inheritance/description.' },
       },
       required: ['class_name'],
+      render: renderClass,
       timeoutMs: 60000,
       async execute(args, exec) {
         let cls = String(args.class_name || '').trim()
@@ -1601,6 +1688,7 @@ function readSettingDoc(list, hit) {
         include_ok: { type: 'boolean', description: 'Include the resolved entries for valid symbols (default true).' },
       },
       timeoutMs: 120000,
+      render: renderApiCheck,
       async execute(args, exec) {
         const list = withRoots()
         if (!list) return noDocsError()
@@ -1649,15 +1737,14 @@ function readSettingDoc(list, hit) {
             const isDir = (() => { try { return statSync(wanted).isDirectory() } catch (e) { return false } })()
             if (isDir && !Array.isArray(args.extensions)) {
               try {
-                const resolvedRoot = findProjectRoot(wanted)
-                const gdCount = listProjectSources((resolvedRoot && resolvedRoot.root) || wanted, { extensions: ['.gd'], maxFiles: 50 }).length
+                const gdCount = listProjectSources(wanted, { extensions: ['.gd'], maxFiles: 50 }).length
                 if (gdCount === 0) extensions = ['.cs']
               } catch (e) {}
             }
             const rootFound = isDir ? findProjectRoot(wanted) : null
             const root = rootFound ? rootFound.root : (isDir ? wanted : dirname(wanted))
             const files = isDir
-              ? listProjectSources(root, { extensions, maxFiles: 2000 })
+              ? listProjectSources(wanted, { extensions, maxFiles: 2000 })
               : [{ abs: wanted, rel: wanted, size: 0 }]
             let analysed = 0
             for (const file of files) {
@@ -1681,7 +1768,7 @@ function readSettingDoc(list, hit) {
             // script-declared properties (`@export var max_health`) are resolved
             // from the project's own scripts, so they are not false positives.
             const sceneFiles = isDir
-              ? listProjectSources(root, { extensions: SCENE_EXTENSIONS, maxFiles: 2000 })
+              ? listProjectSources(wanted, { extensions: SCENE_EXTENSIONS, maxFiles: 2000 })
               : (SCENE_EXTENSIONS.some((e) => wanted.toLowerCase().endsWith(e)) ? [{ abs: wanted, rel: wanted, size: 0 }] : [])
             if (sceneFiles.length > 0) {
               const scripts = buildProjectScriptIndex(root)

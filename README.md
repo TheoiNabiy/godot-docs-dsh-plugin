@@ -65,7 +65,7 @@ npm run build:index
 ## Development
 
 ```bash
-npm test               # 41 checks: registration, every tool, built-in guarantees
+npm test               # 42 checks: registration, every tool, built-in guarantees
 npm run build:index    # regenerate data/docs-index.json.gz from docs/
 node test/bench.mjs    # index build and search timings
 ```
